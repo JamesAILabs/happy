@@ -461,4 +461,87 @@ describe('sessionScanner', () => {
       apiErrorStatus: 429,
     })
   })
+
+  describe('incremental reads', () => {
+    const sessionId = '6d2f3c1a-0b1e-4c57-9d7e-3a7f0e5b8c21'
+    const userLine = (uuid: string, content: string) => JSON.stringify({
+      type: 'user',
+      uuid,
+      message: { role: 'user', content },
+    })
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 200))
+
+    it('delivers a line written in two parts once, when it is complete', async () => {
+      const sessionFile = join(projectDir, `${sessionId}.jsonl`)
+      await writeFile(sessionFile, userLine('u-1', 'first') + '\n')
+      scanner = await createSessionScanner({
+        sessionId: null,
+        workingDirectory: testDir,
+        onMessage: (msg) => collectedMessages.push(msg),
+      })
+      scanner.onNewSession(sessionId)
+      await settle()
+      expect(collectedMessages).toHaveLength(1)
+
+      const second = userLine('u-2', 'second')
+      await appendFile(sessionFile, second.slice(0, 20))
+      await settle()
+      expect(collectedMessages).toHaveLength(1)
+
+      await appendFile(sessionFile, second.slice(20) + '\n' + userLine('u-3', 'third') + '\n')
+      await settle()
+      expect(collectedMessages.map((m) => (m as { uuid: string }).uuid)).toEqual(['u-1', 'u-2', 'u-3'])
+    })
+
+    it('delivers a last line that has no trailing newline', async () => {
+      const sessionFile = join(projectDir, `${sessionId}.jsonl`)
+      await writeFile(sessionFile, userLine('u-1', 'first') + '\n' + userLine('u-2', 'second'))
+      scanner = await createSessionScanner({
+        sessionId: null,
+        workingDirectory: testDir,
+        onMessage: (msg) => collectedMessages.push(msg),
+      })
+      scanner.onNewSession(sessionId)
+      await settle()
+      expect(collectedMessages).toHaveLength(2)
+
+      await appendFile(sessionFile, '\n' + userLine('u-3', 'third') + '\n')
+      await settle()
+      expect(collectedMessages.map((m) => (m as { uuid: string }).uuid)).toEqual(['u-1', 'u-2', 'u-3'])
+    })
+
+    it('starts over when the transcript is rewritten, without re-delivering', async () => {
+      const sessionFile = join(projectDir, `${sessionId}.jsonl`)
+      await writeFile(sessionFile, userLine('u-1', 'first') + '\n' + userLine('u-2', 'second') + '\n')
+      scanner = await createSessionScanner({
+        sessionId: null,
+        workingDirectory: testDir,
+        onMessage: (msg) => collectedMessages.push(msg),
+      })
+      scanner.onNewSession(sessionId)
+      await settle()
+      expect(collectedMessages).toHaveLength(2)
+
+      // Shorter than what was already read: the old offset is past the end.
+      await writeFile(sessionFile, userLine('u-2', 'second') + '\n' + userLine('u-4', 'x') + '\n')
+      await settle()
+      expect(collectedMessages.map((m) => (m as { uuid: string }).uuid)).toEqual(['u-1', 'u-2', 'u-4'])
+    })
+
+    it('only pre-marks what is on disk when the initial session id is given', async () => {
+      const sessionFile = join(projectDir, `${sessionId}.jsonl`)
+      await writeFile(sessionFile, userLine('u-1', 'first') + '\n')
+      scanner = await createSessionScanner({
+        sessionId,
+        workingDirectory: testDir,
+        onMessage: (msg) => collectedMessages.push(msg),
+      })
+      await settle()
+      expect(collectedMessages).toHaveLength(0)
+
+      await appendFile(sessionFile, userLine('u-2', 'second') + '\n')
+      await settle()
+      expect(collectedMessages.map((m) => (m as { uuid: string }).uuid)).toEqual(['u-2'])
+    })
+  })
 })
