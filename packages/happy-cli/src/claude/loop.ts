@@ -48,6 +48,8 @@ interface LoopOptions {
     hookSettingsPath: string
     /** JavaScript runtime to use for spawning Claude Code (default: 'node') */
     jsRuntime?: JsRuntime
+    /** This launch reattached to an existing Happy session, which already holds the transcript's history. */
+    reattachedHappySession?: boolean
 }
 
 export async function loop(opts: LoopOptions): Promise<number> {
@@ -70,7 +72,8 @@ export async function loop(opts: LoopOptions): Promise<number> {
         onModeChange: opts.onModeChange,
         onAbort: opts.onAbort,
         hookSettingsPath: opts.hookSettingsPath,
-        jsRuntime: opts.jsRuntime
+        jsRuntime: opts.jsRuntime,
+        reattachedHappySession: opts.reattachedHappySession,
     });
 
     opts.onSessionReady?.(session)

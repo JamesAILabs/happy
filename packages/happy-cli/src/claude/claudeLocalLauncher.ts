@@ -62,8 +62,27 @@ export async function claudeLocalLauncher(session: Session): Promise<LauncherRes
     
     // Register callback to notify scanner when session ID is found via hook
     // This is important for --continue/--resume where session ID is not known upfront
+    //
+    // When this launch reattached to an existing Happy session, the first
+    // transcript announced is the resumed one and the server already has all of
+    // it: mark what is on disk as processed instead of sending it again. Later
+    // announcements (/clear, compaction) are new transcripts and sync in full.
+    let historyAlreadySynced = session.reattachedHappySession;
+    let lastAnnouncedSessionId: string | null = null;
+    const announceSession = (sessionId: string) => {
+        // The hook reports a session both through the session callback and
+        // directly; the scanner must see it once, or the second report would
+        // start a full read while the first is still marking history.
+        if (sessionId === lastAnnouncedSessionId) {
+            return;
+        }
+        lastAnnouncedSessionId = sessionId;
+        const treatExistingAsProcessed = historyAlreadySynced;
+        historyAlreadySynced = false;
+        return scanner.onNewSession(sessionId, { treatExistingAsProcessed });
+    };
     const scannerSessionCallback = (sessionId: string) => {
-        scanner.onNewSession(sessionId);
+        void announceSession(sessionId);
     };
     session.addSessionFoundCallback(scannerSessionCallback);
 
@@ -128,7 +147,7 @@ export async function claudeLocalLauncher(session: Session): Promise<LauncherRes
         // Handle session start
         const handleSessionStart = (sessionId: string) => {
             session.onSessionFound(sessionId);
-            scanner.onNewSession(sessionId);
+            void announceSession(sessionId);
         }
 
         // Run local mode

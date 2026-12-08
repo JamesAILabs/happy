@@ -25,6 +25,13 @@ export class Session {
     /** JavaScript runtime to use for spawning Claude Code (default: 'node') */
     readonly jsRuntime: JsRuntime;
 
+    /**
+     * This launch reattached to an existing Happy session. Its server-side log
+     * already holds everything in the transcript, so the local scanner must
+     * not replay it.
+     */
+    readonly reattachedHappySession: boolean;
+
     sessionId: string | null;
     mode: 'local' | 'remote' = 'local';
     thinking: boolean = false;
@@ -54,6 +61,7 @@ export class Session {
         hookSettingsPath: string,
         /** JavaScript runtime to use for spawning Claude Code (default: 'node') */
         jsRuntime?: JsRuntime,
+        reattachedHappySession?: boolean,
     }) {
         this.path = opts.path;
         this.api = opts.api;
@@ -71,6 +79,7 @@ export class Session {
         this._onAbort = opts.onAbort;
         this.hookSettingsPath = opts.hookSettingsPath;
         this.jsRuntime = opts.jsRuntime ?? 'node';
+        this.reattachedHappySession = opts.reattachedHappySession ?? false;
 
         // Start keep alive
         this.client.keepAlive(this.thinking, this.mode);

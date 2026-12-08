@@ -34,6 +34,7 @@ import {
 import { Session } from './session';
 import { applySandboxPermissionPolicy, normalizeRemotePermissionMode, resolveInitialClaudePermissionMode, resolveRemoteClaudePermissionMode } from './utils/permissionMode';
 import { decodeBase64, encodeBase64 } from '@/api/encryption';
+import { explicitClaudeResumeId, findSessionForClaudeResume } from '@/resume/findSessionForClaudeResume';
 import type { Session as ApiSession } from '@/api/types';
 import { getProjectPath } from './utils/path';
 import { readConfiguredClaudeModel } from './utils/claudeSettings';
@@ -162,12 +163,42 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     };
 
     // Check for session reconnection env vars (set by daemon for resume-in-place)
-    const reconnectSessionId = process.env.HAPPY_RECONNECT_SESSION_ID;
-    const reconnectKeyBase64 = process.env.HAPPY_RECONNECT_ENCRYPTION_KEY;
-    const reconnectVariant = process.env.HAPPY_RECONNECT_ENCRYPTION_VARIANT as 'legacy' | 'dataKey' | undefined;
-    const reconnectSeq = process.env.HAPPY_RECONNECT_SEQ;
-    const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
-    const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
+    let reconnectSessionId = process.env.HAPPY_RECONNECT_SESSION_ID;
+    let reconnectKeyBase64 = process.env.HAPPY_RECONNECT_ENCRYPTION_KEY;
+    let reconnectVariant = process.env.HAPPY_RECONNECT_ENCRYPTION_VARIANT as 'legacy' | 'dataKey' | undefined;
+    let reconnectSeq = process.env.HAPPY_RECONNECT_SEQ;
+    let reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
+    let reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
+
+    // `happy --resume <claude-session-id>` from a terminal: continue the Happy
+    // session that already holds this conversation instead of creating a new
+    // one and replaying the whole transcript into it. Falls back to a new
+    // session when none is found. HAPPY_NO_SESSION_REUSE=1 opts out.
+    const resumedClaudeSessionId = explicitClaudeResumeId(options.claudeArgs);
+    if (
+        !reconnectSessionId
+        && resumedClaudeSessionId
+        && options.startedBy !== 'daemon'
+        && !process.env.HAPPY_FORK_CLAUDE_SESSION_ID
+        && process.env.HAPPY_NO_SESSION_REUSE !== '1'
+    ) {
+        const reusable = await findSessionForClaudeResume({
+            claudeSessionId: resumedClaudeSessionId,
+            path: workingDirectory,
+            token: credentials.token,
+        });
+        if (reusable) {
+            logger.debug(`[START] Reusing Happy session ${reusable.id} for Claude session ${resumedClaudeSessionId}`);
+            reconnectSessionId = reusable.id;
+            reconnectKeyBase64 = encodeBase64(reusable.encryptionKey);
+            reconnectVariant = reusable.encryptionVariant;
+            reconnectSeq = String(reusable.seq);
+            reconnectMetadataVersion = String(reusable.metadataVersion);
+            reconnectAgentStateVersion = String(reusable.agentStateVersion);
+        } else {
+            logger.debug(`[START] No reusable Happy session for Claude session ${resumedClaudeSessionId}; creating a new one`);
+        }
+    }
 
     let response: ApiSession | null;
     if (reconnectSessionId && reconnectKeyBase64 && reconnectVariant) {
@@ -979,7 +1010,8 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         claudeArgs: options.claudeArgs,
         sandboxConfig,
         hookSettingsPath,
-        jsRuntime: options.jsRuntime
+        jsRuntime: options.jsRuntime,
+        reattachedHappySession: Boolean(reconnectSessionId),
     });
 
     // Cleanup session resources (intervals, callbacks) - prevents memory leak
