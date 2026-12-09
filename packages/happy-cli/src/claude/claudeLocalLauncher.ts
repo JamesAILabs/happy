@@ -5,6 +5,10 @@ import { Future } from "@/utils/future";
 import { createSessionScanner } from "./utils/sessionScanner";
 import { launchFailureMessage } from "./utils/launchFailureMessage";
 import { RawJSONLines } from "./types";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
+import { getProjectPath } from "./utils/path";
+import { findOtherSessionHoldingClaudeHistory } from "@/resume/findSessionForClaudeResume";
 
 /**
  * The model a main-thread assistant turn of this launch ran on, from the local transcript.
@@ -33,10 +37,11 @@ export async function claudeLocalLauncher(session: Session): Promise<LauncherRes
     const launchedAt = Date.now();
 
     // Create scanner
+    const scannerEnv = { ...process.env, ...session.claudeEnvVars };
     const scanner = await createSessionScanner({
         sessionId: session.sessionId,
         workingDirectory: session.path,
-        env: { ...process.env, ...session.claudeEnvVars },
+        env: scannerEnv,
         onMessage: (message) => { 
             // Block SDK summary messages - we generate our own
             if (message.type !== 'summary') {
@@ -69,6 +74,7 @@ export async function claudeLocalLauncher(session: Session): Promise<LauncherRes
     // announcements (/clear, compaction) are new transcripts and sync in full.
     let historyAlreadySynced = session.reattachedHappySession;
     let lastAnnouncedSessionId: string | null = null;
+    let announceChain: Promise<void> = Promise.resolve();
     const announceSession = (sessionId: string) => {
         // The hook reports a session both through the session callback and
         // directly; the scanner must see it once, or the second report would
@@ -77,9 +83,46 @@ export async function claudeLocalLauncher(session: Session): Promise<LauncherRes
             return;
         }
         lastAnnouncedSessionId = sessionId;
-        const treatExistingAsProcessed = historyAlreadySynced;
+        const reattached = historyAlreadySynced;
         historyAlreadySynced = false;
-        return scanner.onNewSession(sessionId, { treatExistingAsProcessed });
+        // Announcements reach the scanner in the order the hook made them.
+        announceChain = announceChain.then(async () => {
+            let treatExistingAsProcessed = reattached;
+            if (!treatExistingAsProcessed) {
+                // `/resume` inside Claude: this launch's Happy session cannot
+                // be swapped for the one that holds the conversation, but a
+                // history the account already has is not uploaded again.
+                const holder = await sessionHoldingExistingTranscript(sessionId);
+                if (holder) {
+                    logger.debug(`[local]: Claude session ${sessionId} is already in Happy session ${holder}; not replaying its history`);
+                    treatExistingAsProcessed = true;
+                }
+            }
+            await scanner.onNewSession(sessionId, { treatExistingAsProcessed });
+        }).catch((error) => {
+            logger.debug('[local]: failed to announce Claude session to the scanner', error);
+        });
+    };
+    /** The other Happy session that already holds this transcript, if it has content and one exists. */
+    const sessionHoldingExistingTranscript = async (sessionId: string): Promise<string | null> => {
+        if (process.env.HAPPY_NO_SESSION_REUSE === '1') {
+            return null;
+        }
+        try {
+            // A new Claude session has no transcript yet: nothing to replay,
+            // so no reason to ask the server.
+            const transcript = join(getProjectPath(session.path, scannerEnv), `${sessionId}.jsonl`);
+            if ((await stat(transcript)).size === 0) {
+                return null;
+            }
+        } catch {
+            return null;
+        }
+        return findOtherSessionHoldingClaudeHistory({
+            claudeSessionId: sessionId,
+            path: session.path,
+            excludeSessionId: session.client.sessionId,
+        });
     };
     const scannerSessionCallback = (sessionId: string) => {
         void announceSession(sessionId);

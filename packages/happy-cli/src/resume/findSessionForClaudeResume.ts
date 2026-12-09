@@ -2,7 +2,7 @@ import axios from 'axios';
 
 import { decodeBase64, decrypt } from '@/api/encryption';
 import { configuration } from '@/configuration';
-import { readPersistedSessions } from '@/persistence';
+import { readCredentials, readPersistedSessions } from '@/persistence';
 import { logger } from '@/ui/logger';
 
 import { ResumableMetadataSchema, type ReconnectableHappySession } from './resolveHappySession';
@@ -80,48 +80,42 @@ export function pickReusableSession<T extends {
     return best;
 }
 
-/**
- * Find the Happy session that already holds the conversation of a Claude
- * session being resumed from the terminal, so `happy --resume <claude-id>`
- * continues that chat instead of creating a new one and replaying the whole
- * transcript into it.
- *
- * Only sessions whose encryption key is in the local session store can be
- * reused. The store does not track the Claude session id (it is written once,
- * before Claude has started), so the id is read from the server's metadata.
- * Any failure returns null and the launch creates a fresh session as before.
- */
-export async function findSessionForClaudeResume(opts: {
-    claudeSessionId: string;
+type DecryptedSession = ReconnectableHappySession & {
+    claudeSessionId?: string;
     path: string;
-    token: string;
-}): Promise<ReconnectableHappySession | null> {
+    ownerAlive: boolean;
+    savedAt: number;
+};
+
+/**
+ * The account's Happy sessions that this machine can decrypt: those whose
+ * encryption key is in the local session store, with the metadata the server
+ * currently holds. The store does not track the Claude session id (it is
+ * written once, before Claude has started), so it is read from the server.
+ * Returns null when the server cannot be reached.
+ */
+async function listDecryptableSessions(token: string): Promise<DecryptedSession[] | null> {
     const local = readPersistedSessions();
     if (Object.keys(local).length === 0) {
-        return null;
+        return [];
     }
 
     let serverSessions: ServerSession[];
     try {
         const response = await axios.get(`${configuration.serverUrl}/v1/sessions`, {
             headers: {
-                Authorization: `Bearer ${opts.token}`,
+                Authorization: `Bearer ${token}`,
                 'X-Happy-Client': `cli-coding-session/${configuration.currentCliVersion}`,
             },
             timeout: 10_000,
         });
         serverSessions = (response.data as { sessions?: ServerSession[] }).sessions ?? [];
     } catch (error) {
-        logger.debug('[RESUME] Could not list Happy sessions; starting a new one', error);
+        logger.debug('[RESUME] Could not list Happy sessions', error);
         return null;
     }
 
-    const candidates: Array<ReconnectableHappySession & {
-        claudeSessionId?: string;
-        path: string;
-        ownerAlive: boolean;
-        savedAt: number;
-    }> = [];
+    const sessions: DecryptedSession[] = [];
     for (const serverSession of serverSessions) {
         const record = local[serverSession.id];
         if (!record) continue;
@@ -131,7 +125,7 @@ export async function findSessionForClaudeResume(opts: {
                 decrypt(encryptionKey, record.encryptionVariant, decodeBase64(serverSession.metadata)),
             );
             if (!parsed.success) continue;
-            candidates.push({
+            sessions.push({
                 id: serverSession.id,
                 active: serverSession.active,
                 metadata: parsed.data as ReconnectableHappySession['metadata'],
@@ -149,11 +143,82 @@ export async function findSessionForClaudeResume(opts: {
             continue;
         }
     }
+    return sessions;
+}
 
+/**
+ * Find the Happy session that already holds the conversation of a Claude
+ * session being resumed from the terminal, so `happy --resume <claude-id>`
+ * continues that chat instead of creating a new one and replaying the whole
+ * transcript into it.
+ *
+ * Only sessions whose encryption key is in the local session store can be
+ * reused. Any failure returns null and the launch creates a fresh session as
+ * before.
+ */
+export async function findSessionForClaudeResume(opts: {
+    claudeSessionId: string;
+    path: string;
+    token: string;
+}): Promise<ReconnectableHappySession | null> {
+    const candidates = await listDecryptableSessions(opts.token);
+    if (!candidates) {
+        return null;
+    }
     const picked = pickReusableSession(candidates, opts.claudeSessionId, opts.path);
     if (!picked) {
         return null;
     }
     const { claudeSessionId: _claudeSessionId, path: _path, ownerAlive: _ownerAlive, savedAt: _savedAt, ...session } = picked;
     return session;
+}
+
+/**
+ * Which other Happy session already holds this Claude session's conversation.
+ * Unlike {@link pickReusableSession} a live owner does not matter: the
+ * question is only whether the history is already on the server.
+ */
+export function pickSessionHoldingHistory<T extends {
+    id: string;
+    claudeSessionId?: string;
+    path: string;
+    seq: number;
+    savedAt: number;
+}>(candidates: T[], claudeSessionId: string, path: string, excludeSessionId: string): T | null {
+    let best: T | null = null;
+    for (const candidate of candidates) {
+        if (candidate.id === excludeSessionId) continue;
+        if (candidate.claudeSessionId !== claudeSessionId || candidate.path !== path) continue;
+        if (candidate.seq <= 0) continue; // Never received a message: holds nothing.
+        if (!best || candidate.savedAt > best.savedAt) best = candidate;
+    }
+    return best;
+}
+
+/**
+ * A Claude session picked with `/resume` inside a running Happy session: the
+ * Happy session of this launch already exists, so it cannot be swapped for
+ * the one that holds the conversation. Returns the id of that other session
+ * when there is one, so the caller can skip replaying a history the account
+ * already has. Null when there is none or it cannot be determined.
+ */
+export async function findOtherSessionHoldingClaudeHistory(opts: {
+    claudeSessionId: string;
+    path: string;
+    excludeSessionId: string;
+}): Promise<string | null> {
+    try {
+        const credentials = await readCredentials();
+        if (!credentials) {
+            return null;
+        }
+        const candidates = await listDecryptableSessions(credentials.token);
+        if (!candidates) {
+            return null;
+        }
+        return pickSessionHoldingHistory(candidates, opts.claudeSessionId, opts.path, opts.excludeSessionId)?.id ?? null;
+    } catch (error) {
+        logger.debug('[RESUME] Could not look for a session holding this history', error);
+        return null;
+    }
 }

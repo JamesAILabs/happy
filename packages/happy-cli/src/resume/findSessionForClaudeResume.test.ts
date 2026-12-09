@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { explicitClaudeResumeId, pickReusableSession } from './findSessionForClaudeResume';
+import { explicitClaudeResumeId, pickReusableSession, pickSessionHoldingHistory } from './findSessionForClaudeResume';
 
 const CLAUDE_ID = '59ab576d-159d-4343-97ed-4613b37e6171';
 
@@ -42,5 +42,26 @@ describe('pickReusableSession', () => {
 
     it('returns null when nothing matches', () => {
         expect(pickReusableSession([], CLAUDE_ID, '/repo')).toBeNull();
+    });
+});
+
+describe('pickSessionHoldingHistory', () => {
+    const base = { claudeSessionId: CLAUDE_ID, path: '/repo', seq: 10, savedAt: 1 };
+
+    it('finds another session with this conversation, live or not', () => {
+        expect(pickSessionHoldingHistory([
+            { ...base, id: 'current', savedAt: 9 },
+            { ...base, id: 'older', savedAt: 1 },
+            { ...base, id: 'newer', savedAt: 5 },
+        ], CLAUDE_ID, '/repo', 'current')?.id).toBe('newer');
+    });
+
+    it('ignores the current session, empty sessions and other conversations', () => {
+        expect(pickSessionHoldingHistory([
+            { ...base, id: 'current' },
+            { ...base, id: 'empty', seq: 0 },
+            { ...base, id: 'other-claude', claudeSessionId: 'x' },
+            { ...base, id: 'other-path', path: '/elsewhere' },
+        ], CLAUDE_ID, '/repo', 'current')).toBeNull();
     });
 });
