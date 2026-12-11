@@ -3,6 +3,7 @@ import { RawJSONLines, RawJSONLinesSchema } from "../types";
 import { parseClaudeGoalStatusTranscriptEvent, type ClaudeGoalStatusTranscriptEvent } from "../claudeGoalStatus";
 import { join } from "node:path";
 import { open } from "node:fs/promises";
+import { readLinesFrom } from "./jsonlLines";
 import { logger } from "@/ui/logger";
 import { startFileWatcher } from "@/modules/watcher/startFileWatcher";
 import { getProjectPath } from "./path";
@@ -69,11 +70,10 @@ export async function createSessionScanner(opts: {
 
     // Mark existing entries as processed and start watching the initial session
     if (opts.sessionId) {
-        let entries = await readSessionEntries(projectDir, opts.sessionId, cursors);
-        logger.debug(`[SESSION_SCANNER] Marking ${entries.length} existing entries as processed from session ${opts.sessionId}`);
-        for (let entry of entries) {
+        const marked = await readSessionEntries(projectDir, opts.sessionId, cursors, (entry) => {
             processedEntryKeys.add(entry.key);
-        }
+        });
+        logger.debug(`[SESSION_SCANNER] Marking ${marked} existing entries as processed from session ${opts.sessionId}`);
         // IMPORTANT: Also start watching the initial session file because Claude Code
         // may continue writing to it even after creating a new session with --resume
         // (agent tasks and other updates can still write to the original session file)
@@ -103,14 +103,15 @@ export async function createSessionScanner(opts: {
 
         // Process sessions
         for (let session of sessions) {
-            const sessionEntries = await readSessionEntries(projectDir, session, cursors);
             let skipped = 0;
             let sentMessages = 0;
             let sentTranscriptEvents = 0;
-            for (let entry of sessionEntries) {
+            // Entries are handled as they are read, never collected: a long
+            // transcript does not fit in memory as parsed objects.
+            const found = await readSessionEntries(projectDir, session, cursors, (entry) => {
                 if (processedEntryKeys.has(entry.key)) {
                     skipped++;
-                    continue;
+                    return;
                 }
                 processedEntryKeys.add(entry.key);
                 if (entry.kind === 'message') {
@@ -122,9 +123,9 @@ export async function createSessionScanner(opts: {
                     opts.onTranscriptEvent?.(entry.event);
                     sentTranscriptEvents++;
                 }
-            }
-            if (sessionEntries.length > 0) {
-                logger.debug(`[SESSION_SCANNER] Session ${session}: found=${sessionEntries.length}, skipped=${skipped}, sentMessages=${sentMessages}, sentTranscriptEvents=${sentTranscriptEvents}`);
+            });
+            if (found > 0) {
+                logger.debug(`[SESSION_SCANNER] Session ${session}: found=${found}, skipped=${skipped}, sentMessages=${sentMessages}, sentTranscriptEvents=${sentTranscriptEvents}`);
             }
         }
 
@@ -211,11 +212,10 @@ export async function createSessionScanner(opts: {
             // file as fresh user prompts. Without this, every previous
             // user message re-appears in the chat after reconnect.
             if (options?.treatExistingAsProcessed) {
-                const existing = await readSessionEntries(projectDir, sessionId, cursors);
-                logger.debug(`[SESSION_SCANNER] Pre-marking ${existing.length} existing entries as processed for new session ${sessionId}`);
-                for (const entry of existing) {
+                const existing = await readSessionEntries(projectDir, sessionId, cursors, (entry) => {
                     processedEntryKeys.add(entry.key);
-                }
+                });
+                logger.debug(`[SESSION_SCANNER] Pre-marking ${existing} existing entries as processed for new session ${sessionId}`);
             }
             if (currentSessionId) {
                 pendingSessions.add(currentSessionId);
@@ -263,103 +263,100 @@ function transcriptEventKey(event: ScannerTranscriptEvent): string {
  * again from the start; callers de-duplicate by entry key, so a re-read never
  * re-delivers an entry.
  */
-async function readSessionEntries(projectDir: string, sessionId: string, cursors: Map<string, TranscriptCursor>): Promise<SessionLogEntry[]> {
+/**
+ * Feed the entries appended to a session transcript since the last call to
+ * `onEntry`, and return how many there were. The file is read in bounded
+ * chunks and entries are handed over one at a time, so neither the text nor
+ * the parsed entries of a large transcript are ever held at once.
+ */
+async function readSessionEntries(
+    projectDir: string,
+    sessionId: string,
+    cursors: Map<string, TranscriptCursor>,
+    onEntry: (entry: SessionLogEntry) => void,
+): Promise<number> {
     const expectedSessionFile = join(projectDir, `${sessionId}.jsonl`);
-    let chunk: Buffer;
-    let cursor: TranscriptCursor;
-    try {
-        const handle = await open(expectedSessionFile, 'r');
-        try {
-            const stats = await handle.stat();
-            const previous = cursors.get(sessionId);
-            const start = previous && previous.ino === stats.ino && previous.offset <= stats.size
-                ? previous.offset
-                : 0;
-            cursor = { ino: stats.ino, offset: start };
-            if (stats.size === start) {
-                // Nothing was appended since the last read.
-                cursors.set(sessionId, cursor);
-                return [];
-            }
-            logger.debug(`[SESSION_SCANNER] Reading session file: ${expectedSessionFile} (bytes ${start}-${stats.size})`);
-            chunk = Buffer.allocUnsafe(stats.size - start);
-            let filled = 0;
-            while (filled < chunk.length) {
-                const { bytesRead } = await handle.read(chunk, filled, chunk.length - filled, start + filled);
-                if (bytesRead === 0) {
-                    break; // Truncated while reading; the next sync starts over.
-                }
-                filled += bytesRead;
-            }
-            chunk = chunk.subarray(0, filled);
-        } finally {
-            await handle.close();
-        }
-    } catch (error) {
-        logger.debug(`[SESSION_SCANNER] Session file not found: ${expectedSessionFile}`);
-        cursors.delete(sessionId);
-        return [];
-    }
-
-    // Only complete lines are consumed. A line without its newline is either
-    // still being written (left for the next sync) or the last line of a file
-    // that does not end in one — taken now if it already parses, so such a
-    // file is read exactly as before.
-    const lastNewline = chunk.lastIndexOf(0x0a);
-    let consumed = lastNewline + 1;
-    const tail = chunk.subarray(consumed).toString('utf-8');
-    if (tail.trim() !== '') {
-        try {
-            JSON.parse(tail);
-            consumed = chunk.length;
-        } catch {
-            // Incomplete line.
-        }
-    } else {
-        consumed = chunk.length;
-    }
-    cursor.offset += consumed;
-    cursors.set(sessionId, cursor);
-
-    let lines = chunk.subarray(0, consumed).toString('utf-8').split('\n');
-    let entries: SessionLogEntry[] = [];
-    for (let l of lines) {
+    let count = 0;
+    const emit = (entry: SessionLogEntry) => {
+        count++;
+        onEntry(entry);
+    };
+    const parseLine = (l: string) => {
         try {
             if (l.trim() === '') {
-                continue;
+                return;
             }
             let message = JSON.parse(l);
-            
+
             // Silently skip known internal Claude Code events
             // These are state/tracking events, not conversation messages
             if (message.type && INTERNAL_CLAUDE_EVENT_TYPES.has(message.type)) {
-                continue;
+                return;
             }
 
             const transcriptEvent = parseClaudeGoalStatusTranscriptEvent(message);
             if (transcriptEvent) {
-                entries.push({
+                emit({
                     kind: 'transcript-event',
                     key: transcriptEventKey(transcriptEvent),
                     event: transcriptEvent,
                 });
-                continue;
+                return;
             }
-            
+
             let parsed = RawJSONLinesSchema.safeParse(message);
             if (!parsed.success) {
                 // Unknown message types are silently skipped
-                continue;
+                return;
             }
-            entries.push({
+            emit({
                 kind: 'message',
                 key: messageKey(parsed.data),
                 message: parsed.data,
             });
         } catch (e) {
             logger.debug(`[SESSION_SCANNER] Error processing message: ${e}`);
-            continue;
         }
+    };
+    // A line without its newline is either still being written (left for the
+    // next sync) or the last line of a file that does not end in one — taken
+    // now if it already parses, so such a file is read exactly as before.
+    const isCompleteLine = (tail: string) => {
+        try {
+            JSON.parse(tail);
+            return true;
+        } catch {
+            return false;
+        }
+    };
+
+    let handle;
+    try {
+        handle = await open(expectedSessionFile, 'r');
+    } catch (error) {
+        logger.debug(`[SESSION_SCANNER] Session file not found: ${expectedSessionFile}`);
+        cursors.delete(sessionId);
+        return 0;
     }
-    return entries;
+    try {
+        const stats = await handle.stat();
+        const previous = cursors.get(sessionId);
+        const start = previous && previous.ino === stats.ino && previous.offset <= stats.size
+            ? previous.offset
+            : 0;
+        if (stats.size === start) {
+            // Nothing was appended since the last read.
+            cursors.set(sessionId, { ino: stats.ino, offset: start });
+            return 0;
+        }
+        logger.debug(`[SESSION_SCANNER] Reading session file: ${expectedSessionFile} (bytes ${start}-${stats.size})`);
+        const consumed = await readLinesFrom(handle, start, stats.size, parseLine, isCompleteLine);
+        cursors.set(sessionId, { ino: stats.ino, offset: start + consumed });
+    } catch (error) {
+        logger.debug(`[SESSION_SCANNER] Could not read session file ${expectedSessionFile}: ${error}`);
+        cursors.delete(sessionId);
+    } finally {
+        await handle.close();
+    }
+    return count;
 }

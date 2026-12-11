@@ -14,6 +14,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { forEachLineSync } from "./jsonlLines";
 import { copyFile, rename, readFile, unlink } from "node:fs/promises";
 import { createReadStream, createWriteStream } from "node:fs";
 import { join } from "node:path";
@@ -182,28 +183,19 @@ export async function listClaudeRewindPoints(
     claudeSessionId: string,
 ): Promise<ClaudeRewindPoint[]> {
     const path = jsonlPath(projectDir, claudeSessionId);
-    let raw: string;
-    try {
-        raw = await readFile(path, 'utf-8');
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-            throw new ForkSourceMissingError(path);
-        }
-        throw error;
-    }
-
     const points: ClaudeRewindPoint[] = [];
-    for (const line of raw.split('\n')) {
-        if (line.length === 0) continue;
+    // Walked line by line: a long transcript does not fit in one string.
+    const visit = (line: string) => {
+        if (line.length === 0) return;
         let parsed: any;
-        try { parsed = JSON.parse(line); } catch { continue; }
-        if (parsed?.type !== 'user') continue;
-        if (parsed.isSidechain) continue;
-        if (typeof parsed.uuid !== 'string' || parsed.uuid.length === 0) continue;
+        try { parsed = JSON.parse(line); } catch { return; }
+        if (parsed?.type !== 'user') return;
+        if (parsed.isSidechain) return;
+        if (typeof parsed.uuid !== 'string' || parsed.uuid.length === 0) return;
         const content = parsed.message?.content;
-        if (typeof content !== 'string') continue;
+        if (typeof content !== 'string') return;
         const trimmed = content.trim();
-        if (trimmed.length === 0) continue;
+        if (trimmed.length === 0) return;
         const timestampRaw = parsed.timestamp;
         const timestamp = typeof timestampRaw === 'string'
             ? Date.parse(timestampRaw)
@@ -213,6 +205,14 @@ export async function listClaudeRewindPoints(
             text: content,
             timestamp: Number.isFinite(timestamp) ? timestamp : Date.now(),
         });
+    };
+    try {
+        forEachLineSync(path, visit);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            throw new ForkSourceMissingError(path);
+        }
+        throw error;
     }
 
     return points;

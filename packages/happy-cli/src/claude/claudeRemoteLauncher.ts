@@ -1,4 +1,5 @@
 import { render } from "ink";
+import { delay } from "@/utils/time";
 import { Session } from "./session";
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { RemoteModeDisplay } from "@/ui/ink/RemoteModeDisplay";
@@ -285,6 +286,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         // actually changes (e.g., new session started or /clear command used).
         // See: https://github.com/anthropics/happy-cli/issues/143
         let previousSessionId: string | null = null;
+        let consecutiveLaunchFailures = 0;
+        let lastLaunchFailureMessage: string | null = null;
         while (!exitReason) {
             logger.debug('[remote]: launch');
             messageBuffer.addMessage('═'.repeat(40), 'status');
@@ -447,6 +450,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                 
                 // Consume one-time Claude flags after spawn
                 session.consumeOneTimeFlags();
+                consecutiveLaunchFailures = 0;
+                lastLaunchFailureMessage = null;
                 
                 if (!exitReason && abortController.signal.aborted) {
                     session.client.closeClaudeSessionTurn('cancelled');
@@ -458,7 +463,20 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                     const authMessage = claudeProviderAuthErrorMessage(e);
                     if (authMessage) await messageQueue.flush();
                     session.client.closeClaudeSessionTurn('failed');
-                    session.client.sendSessionEvent({ type: 'message', message: authMessage ?? launchFailureMessage(e) });
+                    // A launch that fails for a lasting reason fails again at
+                    // once. Retrying without a pause spins the process and
+                    // posts the same failure to the chat thousands of times,
+                    // so say it once per distinct failure and back off.
+                    const failureMessage = authMessage ?? launchFailureMessage(e);
+                    consecutiveLaunchFailures++;
+                    if (failureMessage !== lastLaunchFailureMessage) {
+                        lastLaunchFailureMessage = failureMessage;
+                        session.client.sendSessionEvent({ type: 'message', message: failureMessage });
+                    }
+                    const waitUntil = Date.now() + Math.min(1000 * 2 ** (consecutiveLaunchFailures - 1), 30_000);
+                    while (!exitReason && Date.now() < waitUntil) {
+                        await delay(250);
+                    }
                     continue;
                 }
             } finally {
