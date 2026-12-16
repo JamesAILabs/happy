@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { logger } from '@/ui/logger'
 import { createSessionScanner } from './sessionScanner'
 import { RawJSONLines } from '../types'
 import type { ClaudeGoalStatusTranscriptEvent } from '../claudeGoalStatus'
@@ -461,6 +462,34 @@ describe('sessionScanner', () => {
       apiErrorStatus: 429,
     })
   })
+
+  it('reports a transcript that never appears once, and still reads it when it does', async () => {
+    const sessionId = '0c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f'
+    const debug = vi.spyOn(logger, 'debug')
+    try {
+      scanner = await createSessionScanner({
+        sessionId: null,
+        workingDirectory: testDir,
+        onMessage: (msg) => collectedMessages.push(msg),
+      })
+      scanner.onNewSession(sessionId)
+      // Spans two periodic polls (3 s apart) on top of the initial sync.
+      await new Promise((resolve) => setTimeout(resolve, 6500))
+      const notFound = () => debug.mock.calls.filter(
+        ([line]) => typeof line === 'string' && line.includes('Session file not found') && line.includes(sessionId),
+      ).length
+      expect(notFound()).toBe(1)
+
+      await writeFile(join(projectDir, `${sessionId}.jsonl`), JSON.stringify({
+        type: 'user', uuid: 'late-1', message: { role: 'user', content: 'late' },
+      }) + '\n')
+      await new Promise((resolve) => setTimeout(resolve, 3500))
+      expect(collectedMessages.map((m) => (m as { uuid: string }).uuid)).toEqual(['late-1'])
+      expect(notFound()).toBe(1)
+    } finally {
+      debug.mockRestore()
+    }
+  }, 15000)
 
   describe('incremental reads', () => {
     const sessionId = '6d2f3c1a-0b1e-4c57-9d7e-3a7f0e5b8c21'

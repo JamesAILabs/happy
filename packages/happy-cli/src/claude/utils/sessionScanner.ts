@@ -34,6 +34,9 @@ type TranscriptCursor = {
     offset: number
 };
 
+/** Cursor inode marking a transcript already reported as missing; no real file has it. */
+const MISSING_TRANSCRIPT_INO = -1;
+
 type SessionLogEntry =
     | { kind: 'message'; key: string; message: RawJSONLines }
     | { kind: 'transcript-event'; key: string; event: ScannerTranscriptEvent };
@@ -334,8 +337,13 @@ async function readSessionEntries(
     try {
         handle = await open(expectedSessionFile, 'r');
     } catch (error) {
-        logger.debug(`[SESSION_SCANNER] Session file not found: ${expectedSessionFile}`);
-        cursors.delete(sessionId);
+        // A session Claude announced but never wrote to (the user resumed
+        // another one straight away) is polled for the life of the process.
+        // Say it is missing once, not on every poll.
+        if (cursors.get(sessionId)?.ino !== MISSING_TRANSCRIPT_INO) {
+            logger.debug(`[SESSION_SCANNER] Session file not found: ${expectedSessionFile}`);
+            cursors.set(sessionId, { ino: MISSING_TRANSCRIPT_INO, offset: 0 });
+        }
         return 0;
     }
     try {
